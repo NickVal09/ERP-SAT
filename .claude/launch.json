@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "erp-sat-dev",
+      "runtimeExecutable": "cmd.exe",
+      "runtimeArgs": ["/d", "/c", "D:\\Sat\\Sat\\tools\\npm.cmd", "run", "dev"],
+      "port": 3000
+    }
+  ]
+}

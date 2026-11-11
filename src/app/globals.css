@@ -1,0 +1,163 @@
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  /*
+   * Identidad SAT INDUSTRIALES S.A.C.
+   *   Primario  azul industrial #0A2540 (barras, botones principales, encabezados)
+   *   Acento    azul eléctrico #0070F3 / cyan #00A3E0 (acciones, activos, foco)
+   *   Fondo     #F8FAFC (página) · #FFFFFF (tarjetas)
+   *   Texto     #1E293B (base) · #64748B (subtítulos y metadatos)
+   */
+  :root {
+    --background: oklch(1 0 0); /* #F8FAFC */
+    --foreground: oklch(0.145 0 0); /* #1E293B */
+    --card: oklch(1 0 0);
+    --card-foreground: oklch(0.145 0 0);
+    --popover: oklch(1 0 0);
+    --popover-foreground: oklch(0.145 0 0);
+    --primary: oklch(0.205 0 0); /* #0A2540 */
+    --primary-foreground: oklch(0.985 0 0);
+    --secondary: oklch(0.97 0 0);
+    --secondary-foreground: oklch(0.205 0 0);
+    --muted: oklch(0.97 0 0);
+    --muted-foreground: oklch(0.556 0 0); /* #64748B */
+    --accent: oklch(0.97 0 0); /* fondo de hover, tinte del azul eléctrico */
+    --accent-foreground: oklch(0.205 0 0);
+    --destructive: oklch(0.577 0.245 27.325);
+    --destructive-foreground: 0 0% 100%;
+    --border: oklch(0.922 0 0);
+    --input: oklch(0.922 0 0);
+    --ring: oklch(0.708 0 0); /* #0070F3: bordes de foco */
+    --radius: 0.625rem;
+    /* Marca */
+    --brand-navy: 210 73% 15%; /* #0A2540 */
+    --brand-navy-deep: 212 66% 17%; /* #0F2A4A */
+    --brand-blue: 212 100% 48%; /* #0070F3 */
+    --brand-cyan: 196 100% 44%; /* #00A3E0 */
+    /* Tipos de recurso */
+    --res-labor: 213 80% 50%;
+    --res-material: 152 60% 38%;
+    --res-equipment: 32 90% 50%;
+    --res-subcontract: 280 55% 55%;
+    --chart-1: oklch(0.87 0 0);
+    --chart-2: oklch(0.556 0 0);
+    --chart-3: oklch(0.439 0 0);
+    --chart-4: oklch(0.371 0 0);
+    --chart-5: oklch(0.269 0 0);
+    --sidebar: oklch(0.985 0 0);
+    --sidebar-foreground: oklch(0.145 0 0);
+    --sidebar-primary: oklch(0.205 0 0);
+    --sidebar-primary-foreground: oklch(0.985 0 0);
+    --sidebar-accent: oklch(0.97 0 0);
+    --sidebar-accent-foreground: oklch(0.205 0 0);
+    --sidebar-border: oklch(0.922 0 0);
+    --sidebar-ring: oklch(0.708 0 0);
+  }
+
+  .dark {
+    --background: oklch(0.145 0 0);
+    --foreground: oklch(0.985 0 0);
+    --card: oklch(0.205 0 0);
+    --card-foreground: oklch(0.985 0 0);
+    --popover: oklch(0.205 0 0);
+    --popover-foreground: oklch(0.985 0 0);
+    --primary: oklch(0.922 0 0);
+    --primary-foreground: oklch(0.205 0 0);
+    --secondary: oklch(0.269 0 0);
+    --secondary-foreground: oklch(0.985 0 0);
+    --muted: oklch(0.269 0 0);
+    --muted-foreground: oklch(0.708 0 0);
+    --accent: oklch(0.269 0 0);
+    --accent-foreground: oklch(0.985 0 0);
+    --destructive: oklch(0.704 0.191 22.216);
+    --destructive-foreground: 0 0% 100%;
+    --border: oklch(1 0 0 / 10%);
+    --input: oklch(1 0 0 / 15%);
+    --ring: oklch(0.556 0 0);
+    --brand-navy: 210 73% 15%;
+    --brand-navy-deep: 212 66% 17%;
+    --brand-blue: 212 100% 60%;
+    --brand-cyan: 196 100% 50%;
+    --res-labor: 213 85% 62%;
+    --res-material: 152 55% 50%;
+    --res-equipment: 32 90% 60%;
+    --res-subcontract: 280 60% 68%;
+    --chart-1: oklch(0.87 0 0);
+    --chart-2: oklch(0.556 0 0);
+    --chart-3: oklch(0.439 0 0);
+    --chart-4: oklch(0.371 0 0);
+    --chart-5: oklch(0.269 0 0);
+    --sidebar: oklch(0.205 0 0);
+    --sidebar-foreground: oklch(0.985 0 0);
+    --sidebar-primary: oklch(0.488 0.243 264.376);
+    --sidebar-primary-foreground: oklch(0.985 0 0);
+    --sidebar-accent: oklch(0.269 0 0);
+    --sidebar-accent-foreground: oklch(0.985 0 0);
+    --sidebar-border: oklch(1 0 0 / 10%);
+    --sidebar-ring: oklch(0.556 0 0);
+  }
+
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  /* Encabezados en azul industrial */
+  h1,
+  h2 {
+    @apply text-primary;
+  }
+  .theme {
+    --font-heading: var(--font-sans);
+    --font-sans: var(--font-sans);
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+  }
+}
+
+/*
+ * Gráficos (Gantt y Curva S). Paleta categórica validada (CVD y contraste) en
+ * claro y oscuro: PV azul, EV aqua, AC naranja. "Crítica" usa el color de estado
+ * y siempre va con rótulo; la línea base es neutra.
+ */
+.viz {
+  --viz-pv: #2a78d6;
+  --viz-ev: #1baf7a;
+  --viz-ac: #eb6834;
+  --viz-bar: #86b6ef;
+  --viz-bar-done: #2a78d6;
+  --viz-crit: #f2b8b8;
+  --viz-crit-done: #d03b3b;
+  --viz-base: #94a3b8;
+  --viz-grid: #e2e8f0;
+  --viz-axis: #64748b;
+  --viz-off: #f1f5f9;
+  --viz-holiday: #fdecc8;
+  --viz-link: #64748b;
+  --viz-today: #0a2540;
+  --viz-surface: #ffffff;
+}
+.dark .viz {
+  --viz-pv: #3987e5;
+  --viz-ev: #199e70;
+  --viz-ac: #d95926;
+  --viz-bar: #1c5cab;
+  --viz-bar-done: #6da7ec;
+  --viz-crit: #6b2626;
+  --viz-crit-done: #e66767;
+  --viz-base: #64748b;
+  --viz-grid: #2b3442;
+  --viz-axis: #94a3b8;
+  --viz-off: #1b2230;
+  --viz-holiday: #3a2f12;
+  --viz-link: #94a3b8;
+  --viz-today: #e2e8f0;
+  --viz-surface: #0f1722;
+}

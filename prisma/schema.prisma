@@ -1,0 +1,2353 @@
+// =============================================================================
+//  ERP-SAT · Esquema de datos (PostgreSQL + Prisma)
+//  Módulos: Seguridad/RBAC · Maestros de recursos · Ventas (SD/APU)
+//           Logística (MM) · Operaciones y Mantenimiento (PM)
+//
+//  Convenciones
+//  - Montos:      Decimal(18,4)  · Cantidades/rendimientos: Decimal(18,6)
+//  - Porcentajes: Decimal(9,6) expresados como fracción (0.18 = 18 %)
+//  - Los campos "cache*" / totales los escribe SOLO el motor de cálculo
+//    (src/lib/engine) dentro de la misma transacción que modifica los datos.
+//  - Recursos con herencia por tabla de clase: `Resource` es el supertipo
+//    (FK única para APU, SolPed, OC, Kardex) y LaborRate/Material/Equipment/
+//    Subcontract son sus extensiones 1:1.
+// =============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// -----------------------------------------------------------------------------
+//  ENUMS
+// -----------------------------------------------------------------------------
+
+enum ResourceCategory {
+  MANO_DE_OBRA
+  MATERIAL
+  EQUIPO_HERRAMIENTA
+  SUBCONTRATO
+}
+
+enum Discipline {
+  CIVIL
+  MECANICA
+  ELECTRICA
+  INSTRUMENTACION
+  GENERAL
+}
+
+enum Currency {
+  PEN
+  USD
+}
+
+enum PermissionAction {
+  VIEW
+  CREATE
+  UPDATE
+  DELETE
+  APPROVE
+  EXPORT
+}
+
+enum LaborCategory {
+  OPERARIO
+  OFICIAL
+  AYUDANTE
+  TECNICO
+  SUPERVISOR
+  INGENIERO
+  ADMINISTRATIVO
+}
+
+enum EquipmentOwnership {
+  PROPIO
+  ALQUILADO
+  HERRAMIENTA_MENOR
+}
+
+/// CALCULADA: tarifa por IMA (propio) o alquiler + operación; DIRECTA: costo horario ingresado
+/// Estado operativo del equipo en almacén
+enum EquipmentStatus {
+  OPERATIVO
+  EN_MANTENIMIENTO
+  EN_OBRA
+  BAJA
+}
+
+enum EquipmentRateMode {
+  CALCULADA
+  DIRECTA
+}
+
+enum PriceSource {
+  LISTA
+  COTIZACION_PROVEEDOR
+  ORDEN_COMPRA
+  MANUAL
+}
+
+enum QuoteStatus {
+  BORRADOR
+  EN_REVISION
+  APROBADA // aprobada internamente (Comercial + Gerencia Técnica + Finanzas)
+  ENVIADA // entregada al cliente → revisión bloqueada
+  ADJUDICADA // ganada (buena pro)
+  NO_ADJUDICADA // perdida
+  RECHAZADA // rechazada en revisión interna
+  EN_EJECUCION
+  CERRADA
+  SUPERADA // reemplazada por una revisión posterior
+  FACTURADA // su OT fue facturada al cliente (fin del ciclo)
+}
+
+enum WbsItemType {
+  TITULO
+  PARTIDA
+}
+
+enum ApuQuantityMode {
+  CUADRILLA // Cantidad = (Jornada / Rendimiento) × Cuadrilla
+  CANTIDAD_FIJA // Cantidad ingresada (materiales, subcontratos) × (1 + desperdicio)
+  PORCENTAJE // % sobre la suma de una categoría (p. ej. herramientas = 3 % MO)
+}
+
+enum GgMode {
+  PORCENTAJE
+  DESAGREGADO
+}
+
+enum SupervisionAllocation {
+  GASTOS_GENERALES
+  PRORRATEO_PARTIDAS
+}
+
+enum OverheadGroup {
+  PERSONAL_TECNICO
+  PERSONAL_ADMINISTRATIVO
+  SSOMA
+  EQUIPOS_Y_MOVILIDAD
+  OFICINA_Y_CAMPAMENTO
+  SEGUROS_Y_FIANZAS
+  FINANCIEROS
+  OTROS
+}
+
+enum OverheadNature {
+  FIJO // no depende del plazo
+  VARIABLE // depende del plazo (días hábiles / meses)
+}
+
+enum OverheadBasis {
+  DIAS_HABILES
+  MESES
+  GLOBAL
+  DIAS_PLAZO // plazo de ejecución ofertado (días calendario) — APU.xlsx
+}
+
+/// Método de cálculo de una revisión (ver src/lib/engine/types.ts)
+enum QuoteCalcMethod {
+  S10 // redondeo S10/CAPECO (revisiones anteriores a APU.xlsx)
+  SAT_APU // reglas exactas del libro maestro APU.xlsx (sin redondeo intermedio, GG exigido, TC)
+}
+
+enum ApprovalStage {
+  COMERCIAL
+  GERENCIA_TECNICA
+  FINANZAS
+}
+
+enum ApprovalDecision {
+  PENDIENTE
+  APROBADO
+  RECHAZADO
+}
+
+enum RequisitionStatus {
+  BORRADOR
+  PENDIENTE_APROBACION
+  APROBADA
+  EN_COTIZACION
+  ATENDIDA_PARCIAL
+  ATENDIDA
+  ANULADA
+}
+
+enum SupplierQuoteReviewStatus {
+  ABIERTA
+  EN_EVALUACION
+  ADJUDICADA
+  ANULADA
+}
+
+enum PurchaseOrderStatus {
+  BORRADOR
+  EMITIDA
+  RECEPCION_PARCIAL
+  RECIBIDA
+  CERRADA
+  ANULADA
+}
+
+enum WarehouseType {
+  CENTRAL
+  OBRA
+}
+
+enum MovementType {
+  INGRESO_COMPRA
+  SALIDA_CAMPO
+  TRANSFERENCIA_SALIDA
+  TRANSFERENCIA_INGRESO
+  DEVOLUCION_CAMPO
+  AJUSTE_POSITIVO
+  AJUSTE_NEGATIVO
+  /// Toma de inventario inicial (importación del Excel institucional)
+  SALDO_INICIAL
+}
+
+/// ACTIVA: separa stock para la OT · ATENDIDA: despachada por completo · LIBERADA: devuelta al stock libre (cierre/anulación)
+enum ReservationStatus {
+  ACTIVA
+  ATENDIDA
+  LIBERADA
+}
+
+enum WorkOrderType {
+  PROYECTO
+  MANTENIMIENTO_PREVENTIVO
+  MANTENIMIENTO_CORRECTIVO
+  SERVICIO
+}
+
+enum WorkOrderStatus {
+  PLANIFICADA
+  LIBERADA
+  EN_EJECUCION
+  SUSPENDIDA
+  TERMINADA
+  CERRADA
+  ANULADA
+  /// Factura registrada (Finanzas): estado final, como CERRADA (reservas liberadas, sin partes ni despachos)
+  FACTURADA
+}
+
+/// Informe diario de campo (formato SAT-CPP-IF): tipo de mantenimiento y taller
+enum MaintenanceType {
+  PREVENTIVO
+  CORRECTIVO
+}
+
+enum Workshop {
+  ELECTRICO
+  INSTRUMENTACION
+}
+
+/// Lectura del TDR (términos de referencia) de una cotización
+enum TdrParseStatus {
+  PROCESADO // se extrajo texto y se propusieron partidas / plazo / condiciones
+  SIN_TEXTO // PDF escaneado (imagen) u hoja vacía: queda solo como adjunto
+  ERROR
+}
+
+enum DailyLogStatus {
+  BORRADOR
+  ENVIADO
+  OBSERVADO
+  APROBADO
+}
+
+enum Shift {
+  DIA
+  NOCHE
+}
+
+/// Verificación SSOMA del parte (ATS / PETAR)
+enum SafetyCheck {
+  CUMPLE
+  NO_CUMPLE
+  NO_APLICA
+}
+
+/// Vínculo del cronograma: FS = fin-inicio (por defecto) · SS = inicio-inicio
+enum DependencyType {
+  FS
+  SS
+}
+
+/// Régimen laboral del colaborador (determina beneficios y forma de pago)
+enum LaborRegime {
+  CONSTRUCCION_CIVIL
+  REGIMEN_GENERAL
+  MYPE
+  LOCACION_SERVICIOS
+}
+
+/// Sistema de pensiones del colaborador (planilla): ONP o una AFP del SPP
+enum PensionSystem {
+  ONP
+  AFP_HABITAT
+  AFP_INTEGRA
+  AFP_PRIMA
+  AFP_PROFUTURO
+}
+
+/// Comisión de la AFP: sobre el flujo (remuneración) o mixta (flujo + saldo)
+enum AfpCommission {
+  FLUJO
+  MIXTA
+}
+
+/// Resultado del examen médico ocupacional (EMO)
+enum EmoResult {
+  APTO
+  APTO_CON_RESTRICCIONES
+  NO_APTO
+}
+
+enum AttendanceStatus {
+  PRESENTE
+  FALTA
+  DESCANSO_MEDICO
+  VACACIONES
+  PERMISO
+}
+
+/// Permiso escrito de trabajo de alto riesgo (PETAR)
+enum PetarType {
+  ALTURA
+  CALIENTE
+  ESPACIO_CONFINADO
+  ELECTRICO_LOTO
+}
+
+/// BORRADOR → AUTORIZADO (firmas del supervisor SSOMA y del residente) → CERRADO; ANULADO
+enum PermitStatus {
+  BORRADOR
+  AUTORIZADO
+  CERRADO
+  ANULADO
+}
+
+enum InspectionResult {
+  APTO
+  NO_APTO
+}
+
+/// Rol de quien firma en un registro SSOMA
+enum SignatureRole {
+  SUPERVISOR_SSOMA
+  RESIDENTE
+  SUPERVISOR
+  TRABAJADOR
+  EXPOSITOR
+  ALMACEN
+}
+
+enum TrainingKind {
+  CAPACITACION
+  INDUCCION
+}
+
+enum LibraryDocType {
+  PETS
+  INSTRUCTIVO
+  PROTOCOLO
+  OTRO
+}
+
+enum DocumentType {
+  COTIZACION
+  FCC
+  PRESUPUESTO_EXCEL
+  SOLPED
+  ORDEN_COMPRA
+  PARTE_DIARIO
+}
+
+// -----------------------------------------------------------------------------
+//  1. SEGURIDAD · USUARIOS · RBAC · AUDITORÍA
+// -----------------------------------------------------------------------------
+
+model User {
+  id            String    @id @default(cuid())
+  name          String
+  email         String    @unique
+  emailVerified DateTime?
+  image         String?
+  passwordHash  String? // solo si se usa proveedor Credentials
+  jobTitle      String?
+  isActive      Boolean   @default(true)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  roles    UserRole[]
+  accounts Account[]
+  sessions Session[]
+
+  quotesCreated        ProjectQuote[]        @relation("QuoteCreatedBy")
+  quotesOwned          ProjectQuote[]        @relation("QuoteOwner")
+  approvals            QuoteApproval[]
+  requisitions         PurchaseRequisition[] @relation("RequisitionRequestedBy")
+  purchaseOrders       PurchaseOrder[]       @relation("PurchaseOrderCreatedBy")
+  movements            InventoryMovement[]
+  reservations         Reservation[]
+  workOrdersResident   WorkOrder[]           @relation("WorkOrderResident")
+  workOrdersSupervised WorkOrder[]           @relation("WorkOrderSupervisor")
+  dailyLogsReported    DailyWorkLog[]        @relation("DailyLogReporter")
+  dailyLogsApproved    DailyWorkLog[]        @relation("DailyLogApprover")
+  dailyLogsReviewed    DailyWorkLog[]        @relation("DailyLogReviewer")
+  dailyLogPhotos       DailyLogPhoto[]
+  baselinesFixed       ScheduleBaseline[]
+  assignmentsCreated   Assignment[]
+  attendanceCreated    AttendanceRecord[]
+  employee             Employee?
+  libraryDocuments     LibraryDocument[]
+  notifications        Notification[]
+  auditLogs            AuditLog[]
+  documents            GeneratedDocument[]
+  safetyFiles          SafetyFile[]
+  workPermits          WorkPermit[]
+  safetyAnalyses       SafetyAnalysis[]
+  safetyTalks          SafetyTalk[]
+  toolInspections      ToolInspection[]
+  ppeDeliveries        PpeDelivery[]
+  procedureAcks        ProcedureAck[]
+  inventoryImports     InventoryImport[]
+  employeeImports      EmployeeImport[]
+  tdrDocuments         QuoteTdrDocument[]
+  fieldVisits          FieldVisit[]
+  fieldVisitPhotos     FieldVisitPhoto[]
+
+  @@map("users")
+}
+
+model Role {
+  id          String  @id @default(cuid())
+  /// ADMIN, GERENTE_TECNICO, COMERCIAL, LOGISTICA, RESIDENTE, SSOMA, FINANZAS…
+  code        String  @unique
+  name        String
+  description String?
+  isSystem    Boolean @default(false) // los roles de sistema no se pueden eliminar
+
+  users       UserRole[]
+  permissions RolePermission[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id       String           @id @default(cuid())
+  /// Recurso protegido: "quote", "apu", "resource", "requisition", "purchase_order",
+  /// "inventory", "work_order", "daily_log", "user", "settings"…
+  resource String
+  action   PermissionAction
+
+  roles RolePermission[]
+
+  @@unique([resource, action])
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String
+  permissionId String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model UserRole {
+  userId     String
+  roleId     String
+  assignedAt DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role       Role     @relation(fields: [roleId], references: [id], onDelete: Restrict)
+
+  @@id([userId, roleId])
+  @@map("user_roles")
+}
+
+// --- Tablas requeridas por el adaptador Prisma de Auth.js (NextAuth v5) ---
+
+model Account {
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String?
+  access_token      String?
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String?
+  session_state     String?
+  user              User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([provider, providerAccountId])
+  @@map("auth_accounts")
+}
+
+model Session {
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("auth_sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String
+  expires    DateTime
+
+  @@id([identifier, token])
+  @@map("auth_verification_tokens")
+}
+
+/// Bitácora inmutable (solo INSERT). Se escribe desde el servicio de dominio.
+model AuditLog {
+  id        String   @id @default(cuid())
+  userId    String?
+  action    String // CREATE | UPDATE | DELETE | STATUS_CHANGE | APPROVE | EXPORT | LOGIN…
+  entity    String // "ProjectQuote", "ApuDetail"…
+  entityId  String
+  before    Json?
+  after     Json?
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([entity, entityId])
+  @@index([userId, createdAt])
+  @@map("audit_logs")
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String // APPROVAL_REQUIRED | QUOTE_APPROVED | STOCK_ALERT | PO_RECEIVED…
+  title     String
+  body      String?
+  link      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+/// Correlativos de documentos: SAT-26-PE-0001, SP-26-0001, OC-26-0001, OT-26-0001…
+model DocumentSequence {
+  id         String @id @default(cuid())
+  prefix     String // "SAT-{YY}-PE", "SP", "OC", "OT", "PD"
+  year       Int
+  lastNumber Int    @default(0)
+
+  @@unique([prefix, year])
+  @@map("document_sequences")
+}
+
+/// Parámetros globales (IGV, jornada por defecto, tasas EsSalud/SCTR, redondeo…)
+model CompanySetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  @@map("company_settings")
+}
+
+// -----------------------------------------------------------------------------
+//  2. TERCEROS · UNIDADES · CALENDARIOS
+// -----------------------------------------------------------------------------
+
+model Client {
+  id           String   @id @default(cuid())
+  ruc          String   @unique @db.VarChar(11)
+  businessName String // Razón social
+  tradeName    String?
+  address      String?
+  sector       String? // Minería, Agroindustria, Energía, Pesca…
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  contacts ClientContact[]
+  quotes   ProjectQuote[]
+
+  @@map("clients")
+}
+
+model ClientContact {
+  id       String  @id @default(cuid())
+  clientId String
+  name     String
+  position String?
+  email    String?
+  phone    String?
+
+  client Client         @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  quotes ProjectQuote[]
+
+  @@index([clientId])
+  @@map("client_contacts")
+}
+
+model Supplier {
+  id           String   @id @default(cuid())
+  ruc          String   @unique @db.VarChar(11)
+  businessName String
+  tradeName    String?
+  address      String?
+  contactName  String?
+  email        String?
+  phone        String?
+  paymentTerms String? // "Contado", "Crédito 30 días"…
+  rating       Decimal? @db.Decimal(3, 2) // evaluación de proveedor 0–5
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  suggestedFor   Material[]
+  subcontracts   Subcontract[]
+  priceHistory   ResourcePriceHistory[]
+  supplierQuotes SupplierQuote[]
+  purchaseOrders PurchaseOrder[]
+
+  @@map("suppliers")
+}
+
+model UnitOfMeasure {
+  id   String @id @default(cuid())
+  code String @unique // hh, hm, und, m, m2, m3, kg, gal, glb, dia, mes, %MO
+  name String
+
+  resources     Resource[]
+  wbsItems      WbsItem[]
+  apuTemplates  ApuTemplate[]
+  overheadItems OverheadItem[]
+
+  @@map("units_of_measure")
+}
+
+/// Calendario laboral: máscara de no laborables estilo Excel NETWORKDAYS.INTL
+/// (7 dígitos Lun→Dom, "1" = no laborable). "0000001" = Lun–Sáb laborables.
+model WorkCalendar {
+  id          String  @id @default(cuid())
+  name        String  @unique
+  weekendMask String  @default("0000001") @db.Char(7)
+  isDefault   Boolean @default(false)
+
+  holidays   Holiday[]
+  quotes     ProjectQuote[]
+  workOrders WorkOrder[]
+
+  @@map("work_calendars")
+}
+
+model Holiday {
+  id         String   @id @default(cuid())
+  calendarId String
+  date       DateTime @db.Date
+  name       String
+  isNational Boolean  @default(true)
+
+  calendar WorkCalendar @relation(fields: [calendarId], references: [id], onDelete: Cascade)
+
+  @@unique([calendarId, date])
+  @@map("holidays")
+}
+
+// -----------------------------------------------------------------------------
+//  3. MAESTROS DE RECURSOS (MASTER DATA)
+// -----------------------------------------------------------------------------
+
+/// Supertipo de todo insumo. APU, SolPed, OC, Kardex y partes diarios
+/// referencian SIEMPRE a `Resource` → una sola FK con integridad referencial.
+model Resource {
+  id         String           @id @default(cuid())
+  code       String           @unique // MO-0001, MT-0001, EQ-0001, SC-0001
+  name       String
+  category   ResourceCategory
+  unitId     String
+  discipline Discipline       @default(GENERAL)
+  currency   Currency         @default(PEN)
+  /// Costo base (precio de lista sin marginar / costo horario calculado)
+  baseCost   Decimal          @default(0) @db.Decimal(24, 10)
+  /// Precio vigente que ingresa al APU = baseCost × factor de marginación
+  unitPrice  Decimal          @default(0) @db.Decimal(24, 10)
+  isActive   Boolean          @default(true)
+  createdAt  DateTime         @default(now())
+  updatedAt  DateTime         @updatedAt
+
+  unit        UnitOfMeasure @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  labor       LaborRate?
+  material    Material?
+  equipment   Equipment?
+  subcontract Subcontract?
+
+  priceHistory          ResourcePriceHistory[]
+  apuTemplateDetails    ApuTemplateDetail[]
+  apuDetails            ApuDetail[]
+  overheadItems         OverheadItem[]
+  requisitionLines      PurchaseRequisitionLine[]
+  purchaseOrderLines    PurchaseOrderLine[]
+  inventoryMovements    InventoryMovement[]
+  stockItems            StockItem[]
+  reservations          Reservation[]
+  dailyLaborEntries     DailyLogLabor[]
+  dailyEquipmentEntries DailyLogEquipment[]
+  dailyMaterialEntries  DailyLogMaterial[]
+  jobTitles             JobTitle[]
+  toolInspections       ToolInspection[]
+
+  @@index([category, isActive])
+  @@index([name])
+  @@map("resources")
+}
+
+/// Tarifa de mano de obra (régimen general Perú, parametrizable).
+model LaborRate {
+  id                     String        @id @default(cuid())
+  resourceId             String        @unique
+  position               String // Cargo: Técnico electricista, Soldador 6G, Ing. Residente…
+  laborCategory          LaborCategory
+  monthlySalary          Decimal       @db.Decimal(18, 4)
+  familyAllowance        Decimal       @default(0) @db.Decimal(18, 4)
+  dailyHours             Decimal       @default(8) @db.Decimal(5, 2) // jornada ordinaria
+  weeklyHours            Decimal       @default(48) @db.Decimal(5, 2)
+  // Sobretiempos (D.S. 007-2002-TR): primeras 2 h +25 %, siguientes +35 %
+  overtimeTier1Hours     Decimal       @default(2) @db.Decimal(5, 2)
+  overtimeTier1Factor    Decimal       @default(0.25) @db.Decimal(9, 6)
+  overtimeTier2Factor    Decimal       @default(0.35) @db.Decimal(9, 6)
+  // Cargas sociales y beneficios (fracciones sobre la remuneración)
+  gratificationRate      Decimal       @default(0.166667) @db.Decimal(9, 6) // 2 sueldos / 12
+  gratificationBonusRate Decimal       @default(0.09) @db.Decimal(9, 6) // Ley 30334 (sobre grati)
+  ctsRate                Decimal       @default(0.097222) @db.Decimal(9, 6) // (1 + 1/6) / 12
+  vacationRate           Decimal       @default(0.083333) @db.Decimal(9, 6) // 1 / 12
+  essaludRate            Decimal       @default(0.09) @db.Decimal(9, 6)
+  sctrHealthRate         Decimal       @default(0) @db.Decimal(9, 6)
+  sctrPensionRate        Decimal       @default(0) @db.Decimal(9, 6)
+  lifeInsuranceRate      Decimal       @default(0) @db.Decimal(9, 6) // Vida Ley
+  otherChargesRate       Decimal       @default(0) @db.Decimal(9, 6)
+  /// EPP, alimentación, movilidad, exámenes médicos… (S/ por mes)
+  monthlyFixedAllowances Decimal       @default(0) @db.Decimal(18, 4)
+  validFrom              DateTime      @default(now())
+  // Resultados del motor (labor.ts)
+  cacheLegalHourlyWage   Decimal       @default(0) @db.Decimal(18, 4) // (sueldo + AF) / 30 / jornada
+  cacheMonthlyCost       Decimal       @default(0) @db.Decimal(24, 10) // costo empresa mensual
+  cacheHourlyCost        Decimal       @default(0) @db.Decimal(24, 10) // costo $/hh
+  cacheDailyCost         Decimal       @default(0) @db.Decimal(24, 10) // costo $/día-hombre (GG por plazo)
+  /// Régimen de cálculo: REGIMEN_GENERAL (labor.ts) o MYPE = pequeña empresa REMYPE (labor-remype.ts)
+  regime                 LaborRegime   @default(REGIMEN_GENERAL)
+  eppMonthly             Decimal       @default(0) @db.Decimal(18, 4) // EPP (S/ por mes)
+  eppSpecialMonthly      Decimal       @default(0) @db.Decimal(18, 4) // EPP especial
+  covidMonthly           Decimal       @default(0) @db.Decimal(18, 4)
+  medicalExamMonthly     Decimal       @default(0) @db.Decimal(18, 4) // EMO prorrateado por mes
+
+  resource Resource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+
+  @@map("labor_rates")
+}
+
+model Material {
+  id                   String   @id @default(cuid())
+  resourceId           String   @unique
+  sku                  String? // N° de parte del fabricante
+  brand                String?
+  model                String?
+  specification        String?
+  minStock             Decimal  @default(0) @db.Decimal(18, 6)
+  leadTimeDays         Int      @default(0)
+  suggestedSupplierId  String?
+  /// Si es null se aplica MarginTier según el umbral de costo
+  marginFactorOverride Decimal? @db.Decimal(9, 6)
+
+  resource          Resource  @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  suggestedSupplier Supplier? @relation(fields: [suggestedSupplierId], references: [id], onDelete: SetNull)
+
+  @@index([sku])
+  @@map("materials")
+}
+
+/// Equipos: tarifa horaria por método de Inversión Media Anual (IMA).
+model Equipment {
+  id                 String             @id @default(cuid())
+  resourceId         String             @unique
+  ownership          EquipmentOwnership
+  rateMode           EquipmentRateMode  @default(DIRECTA)
+  capacity           String? // "50 t", "400 A", "1/2\" – 2\""
+  brand              String?
+  model              String?
+  acquisitionValue   Decimal            @default(0) @db.Decimal(18, 4) // Va
+  residualValuePct   Decimal            @default(0.2) @db.Decimal(9, 6) // Vr / Va
+  usefulLifeYears    Decimal            @default(5) @db.Decimal(6, 2) // n
+  annualHours        Decimal            @default(2000) @db.Decimal(10, 2)
+  interestRate       Decimal            @default(0.12) @db.Decimal(9, 6)
+  insuranceRate      Decimal            @default(0.03) @db.Decimal(9, 6) // seguros + impuestos + almacenaje
+  maintenanceFactor  Decimal            @default(0.8) @db.Decimal(9, 6) // fracción de la depreciación
+  fuelGalPerHour     Decimal            @default(0) @db.Decimal(10, 4)
+  fuelPricePerGal    Decimal            @default(0) @db.Decimal(18, 4)
+  lubricantFactor    Decimal            @default(0) @db.Decimal(9, 6) // fracción del combustible
+  wearCostPerHour    Decimal            @default(0) @db.Decimal(18, 4) // llantas, piezas de desgaste
+  rentalRatePerHour  Decimal?           @db.Decimal(18, 4) // si ALQUILADO
+  cacheHourlyRate    Decimal            @default(0) @db.Decimal(18, 4)
+  // Ficha de almacén (/almacen/equipos)
+  serialNumber       String?
+  hourMeter          Decimal?           @db.Decimal(12, 1) // horómetro actual (h)
+  status             EquipmentStatus    @default(OPERATIVO)
+  /// Foto principal: URL que sirve la app (/api/equipos/<resourceId>/foto/principal?v=…)
+  imageUrl           String?
+  /// Archivo en storage/equipos/<código>/ (EQUIPMENT_STORAGE_DIR para cambiar la raíz)
+  imageKey           String?
+  /// Foto de la placa de características
+  plateImageUrl      String?
+  plateImageKey      String?
+  /// Ubicación en almacén (estante / nivel), p. ej. "PE01.02.A"
+  location           String?
+  /// Unidades físicas del ítem cuando no tienen serie individual (escaleras, kits…)
+  units              Int                @default(1)
+  notes              String?            @db.Text
+  /// OT donde está el equipo (estado EN_OBRA): se despacha con inspección pre-uso vigente
+  currentWorkOrderId String?
+
+  resource         Resource   @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  currentWorkOrder WorkOrder? @relation("EquipmentOnSite", fields: [currentWorkOrderId], references: [id], onDelete: SetNull)
+
+  @@index([currentWorkOrderId])
+  @@map("equipment")
+}
+
+model Subcontract {
+  id           String  @id @default(cuid())
+  resourceId   String  @unique
+  scope        String  @db.Text
+  supplierId   String?
+  baseCost     Decimal @db.Decimal(18, 4)
+  marginFactor Decimal @default(1) @db.Decimal(9, 6)
+
+  resource Resource  @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  supplier Supplier? @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+
+  @@map("subcontracts")
+}
+
+/// Factor de marginación por umbral de costo (p. ej. < S/100 → 1.30; 100–1000 → 1.20; > 1000 → 1.12)
+model MarginTier {
+  id        String           @id @default(cuid())
+  category  ResourceCategory
+  minCost   Decimal          @db.Decimal(18, 4) // inclusivo
+  maxCost   Decimal?         @db.Decimal(18, 4) // exclusivo; null = sin tope
+  factor    Decimal          @db.Decimal(9, 6)
+  validFrom DateTime         @default(now())
+
+  @@index([category, minCost])
+  @@map("margin_tiers")
+}
+
+/// Historial de precios (lista vigente = último validFrom <= fecha de cálculo)
+model ResourcePriceHistory {
+  id         String      @id @default(cuid())
+  resourceId String
+  baseCost   Decimal     @db.Decimal(24, 10)
+  unitPrice  Decimal     @db.Decimal(24, 10)
+  currency   Currency    @default(PEN)
+  source     PriceSource
+  supplierId String?
+  reference  String? // N° de cotización / OC
+  validFrom  DateTime
+  createdAt  DateTime    @default(now())
+
+  resource Resource  @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  supplier Supplier? @relation(fields: [supplierId], references: [id], onDelete: SetNull)
+
+  @@index([resourceId, validFrom(sort: Desc)])
+  @@map("resource_price_history")
+}
+
+/// Catálogo de APU / rendimientos estándar reutilizables entre cotizaciones.
+model ApuTemplate {
+  id          String     @id @default(cuid())
+  code        String     @unique
+  name        String
+  unitId      String
+  discipline  Discipline @default(GENERAL)
+  dailyOutput Decimal    @db.Decimal(18, 6) // rendimiento (und/día)
+  dailyHours  Decimal    @default(8) @db.Decimal(5, 2)
+  notes       String?
+  isActive    Boolean    @default(true)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+
+  unit       UnitOfMeasure          @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  details    ApuTemplateDetail[]
+  usedIn     ApuHeader[]
+  procedures ApuTemplateProcedure[]
+
+  @@index([discipline, isActive])
+  @@map("apu_templates")
+}
+
+model ApuTemplateDetail {
+  id           String            @id @default(cuid())
+  templateId   String
+  resourceId   String
+  quantityMode ApuQuantityMode
+  crew         Decimal?          @db.Decimal(10, 4) // cuadrilla
+  quantity     Decimal?          @db.Decimal(18, 6)
+  wastePct     Decimal           @default(0) @db.Decimal(9, 6)
+  percentBase  ResourceCategory?
+  percent      Decimal?          @db.Decimal(9, 6)
+  sortOrder    Int               @default(0)
+
+  template ApuTemplate @relation(fields: [templateId], references: [id], onDelete: Cascade)
+  resource Resource    @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+
+  @@index([templateId])
+  @@map("apu_template_details")
+}
+
+// -----------------------------------------------------------------------------
+//  4. VENTAS (SD) · COTIZACIONES · WBS · APU · GASTOS GENERALES · APROBACIONES
+// -----------------------------------------------------------------------------
+
+/// Una fila por REVISIÓN. Rev A, B, C… comparten `code`. Una revisión con
+/// isLocked = true (APROBADA / ENVIADA / posteriores) es de solo lectura: los
+/// cambios exigen clonar a la siguiente revisión (ver engine/revision.ts y
+/// prisma/sql/quote_lock_triggers.sql, que lo refuerza a nivel de base de datos).
+model ProjectQuote {
+  id                    String                @id @default(cuid())
+  code                  String // SAT-26-PE-0001
+  revision              String                @default("A")
+  revisionNumber        Int                   @default(0) // A=0, B=1…
+  previousRevisionId    String?
+  title                 String // nombre del proyecto / servicio
+  clientId              String
+  contactId             String?
+  location              String? // lugar de ejecución
+  discipline            Discipline            @default(GENERAL)
+  quoteDate             DateTime              @default(now()) @db.Date
+  validityDays          Int                   @default(15)
+  /// Plazo de ejecución declarado (días calendario). null → se usa el cronograma (días hábiles).
+  executionDays         Int?
+  currency              Currency              @default(PEN)
+  exchangeRate          Decimal?              @db.Decimal(10, 4)
+  // Jornada y cronograma
+  dailyHours            Decimal               @default(8) @db.Decimal(5, 2)
+  calendarId            String?
+  startDate             DateTime?             @db.Date
+  endDate               DateTime?             @db.Date
+  supervisionAllocation SupervisionAllocation @default(GASTOS_GENERALES)
+  calcMethod            QuoteCalcMethod       @default(SAT_APU)
+  // Estado / workflow
+  status                QuoteStatus           @default(BORRADOR)
+  isLocked              Boolean               @default(false)
+  lockedAt              DateTime?
+  lockedSnapshot        Json? // resultado del motor congelado al bloquear
+  /// Calendario del plazo congelado al enviar a aprobación ({ name, weekendMask, holidays[] });
+  /// null = usa el calendario vigente (borradores). Así editar feriados no altera lo firmado.
+  frozenCalendar        Json?
+  sentAt                DateTime?
+  awardedAt             DateTime?
+  lostReason            String?
+  // Textos comerciales (FCC)
+  scope                 String?               @db.Text
+  exclusions            String?               @db.Text
+  paymentTerms          String?
+  deliveryTerms         String?
+  warrantyTerms         String?
+  notes                 String?               @db.Text
+  ownerId               String? // ejecutivo comercial
+  createdById           String
+  createdAt             DateTime              @default(now())
+  updatedAt             DateTime              @updatedAt
+  // Totales calculados (engine/budget.ts)
+  cacheWorkingDays      Int?
+  cacheLaborCost        Decimal               @default(0) @db.Decimal(18, 4)
+  cacheMaterialCost     Decimal               @default(0) @db.Decimal(18, 4)
+  cacheEquipmentCost    Decimal               @default(0) @db.Decimal(18, 4)
+  cacheSubcontractCost  Decimal               @default(0) @db.Decimal(18, 4)
+  cacheDirectCost       Decimal               @default(0) @db.Decimal(18, 4)
+  cacheOverhead         Decimal               @default(0) @db.Decimal(18, 4)
+  cacheUtility          Decimal               @default(0) @db.Decimal(18, 4)
+  cacheDiscount         Decimal               @default(0) @db.Decimal(18, 4)
+  cacheSubtotal         Decimal               @default(0) @db.Decimal(18, 4)
+  cacheTax              Decimal               @default(0) @db.Decimal(18, 4)
+  cacheTotal            Decimal               @default(0) @db.Decimal(18, 4)
+  cacheCalculatedAt     DateTime?
+
+  client           Client         @relation(fields: [clientId], references: [id], onDelete: Restrict)
+  contact          ClientContact? @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  calendar         WorkCalendar?  @relation(fields: [calendarId], references: [id], onDelete: SetNull)
+  owner            User?          @relation("QuoteOwner", fields: [ownerId], references: [id], onDelete: SetNull)
+  createdBy        User           @relation("QuoteCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  previousRevision ProjectQuote?  @relation("QuoteRevisions", fields: [previousRevisionId], references: [id], onDelete: Restrict)
+  nextRevisions    ProjectQuote[] @relation("QuoteRevisions")
+
+  markup        QuoteMarkup?
+  wbsItems      WbsItem[]
+  overheadItems OverheadItem[]
+  approvals     QuoteApproval[]
+  requisitions  PurchaseRequisition[]
+  workOrder     WorkOrder?
+  documents     GeneratedDocument[]
+  tdrDocuments  QuoteTdrDocument[]
+  fieldVisits   FieldVisit[]
+
+  @@unique([code, revision])
+  @@index([status])
+  @@index([clientId, quoteDate])
+  @@map("project_quotes")
+}
+
+model QuoteMarkup {
+  id            String   @id @default(cuid())
+  quoteId       String   @unique
+  ggMode        GgMode   @default(DESAGREGADO)
+  ggPercent     Decimal  @default(0) @db.Decimal(9, 6) // usado si ggMode = PORCENTAJE
+  utilityPct    Decimal  @default(0.10) @db.Decimal(9, 6)
+  discountPct   Decimal  @default(0) @db.Decimal(9, 6) // sobre (CD + GG + U)
+  igvRate       Decimal  @default(0.18) @db.Decimal(9, 6)
+  applyIgv      Boolean  @default(true)
+  ggRequiredPct Decimal? @db.Decimal(9, 6) // % GG exigido por el cliente (SAT_APU); null = GG real
+  updatedAt     DateTime @updatedAt
+
+  quote ProjectQuote @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+
+  @@map("quote_markups")
+}
+
+/// Gastos Generales desagregados (fijos y variables).
+/// Personal de supervisión con `isSupervision` puede prorratearse a las partidas.
+model OverheadItem {
+  id            String         @id @default(cuid())
+  quoteId       String
+  group         OverheadGroup
+  nature        OverheadNature
+  basis         OverheadBasis
+  description   String
+  resourceId    String? // enlace opcional a LaborRate (Residente, SSOMA…)
+  unitId        String?
+  quantity      Decimal        @default(1) @db.Decimal(18, 6) // n° personas / unidades
+  participation Decimal        @default(1) @db.Decimal(9, 6) // % dedicación
+  duration      Decimal?       @db.Decimal(18, 6) // null → días hábiles / meses del cronograma
+  unitCost      Decimal        @db.Decimal(24, 10) // por día, por mes o global según basis
+  isSupervision Boolean        @default(false)
+  sortOrder     Int            @default(0)
+  cachePartial  Decimal        @default(0) @db.Decimal(18, 4)
+
+  quote    ProjectQuote   @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  resource Resource?      @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  unit     UnitOfMeasure? @relation(fields: [unitId], references: [id], onDelete: Restrict)
+
+  @@index([quoteId, sortOrder])
+  @@map("overhead_items")
+}
+
+/// Estructura de Desglose de Trabajo. TITULO agrupa; PARTIDA lleva metrado y APU.
+model WbsItem {
+  id              String      @id @default(cuid())
+  quoteId         String
+  parentId        String?
+  code            String // 01.00.00 · 01.01.00 · 01.01.01
+  sortOrder       Int         @default(0)
+  level           Int         @default(0)
+  itemType        WbsItemType
+  description     String
+  unitId          String?
+  quantity        Decimal     @default(0) @db.Decimal(18, 6) // metrado
+  /// Precio unitario directo (partida sin APU). Excluyente con `apu`: o se arma el APU o se cotiza el P.U.
+  directUnitPrice Decimal?    @db.Decimal(18, 4)
+  discipline      Discipline?
+  crews           Int         @default(1) // cuadrillas en paralelo (cronograma)
+  plannedStart    DateTime?   @db.Date
+  plannedEnd      DateTime?   @db.Date
+  notes           String?
+  cacheUnitCost   Decimal     @default(0) @db.Decimal(18, 4)
+  cacheTotal      Decimal     @default(0) @db.Decimal(18, 4)
+
+  quote    ProjectQuote   @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  parent   WbsItem?       @relation("WbsTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children WbsItem[]      @relation("WbsTree")
+  unit     UnitOfMeasure? @relation(fields: [unitId], references: [id], onDelete: Restrict)
+  apu      ApuHeader?
+
+  workOrderTasks   WorkOrderTask[]
+  progressEntries  DailyLogProgress[]
+  laborEntries     DailyLogLabor[]
+  equipmentEntries DailyLogEquipment[]
+  materialEntries  DailyLogMaterial[]
+  movements        InventoryMovement[]
+  baselineTasks    ScheduleBaselineTask[]
+  procedures       WbsItemProcedure[]
+  ipercRows        IpercRow[]
+
+  @@unique([quoteId, code])
+  @@index([quoteId, parentId, sortOrder])
+  @@map("wbs_items")
+}
+
+model ApuHeader {
+  id                   String   @id @default(cuid())
+  wbsItemId            String   @unique
+  templateId           String?
+  dailyOutput          Decimal  @db.Decimal(18, 6) // rendimiento (und/día)
+  dailyHours           Decimal? @db.Decimal(5, 2) // null → jornada de la cotización
+  equipmentDailyOutput Decimal? @db.Decimal(18, 6) // rendimiento E.Q.; null → el de M.O.
+  cacheLaborCost       Decimal  @default(0) @db.Decimal(18, 4)
+  cacheMaterialCost    Decimal  @default(0) @db.Decimal(18, 4)
+  cacheEquipmentCost   Decimal  @default(0) @db.Decimal(18, 4)
+  cacheSubcontractCost Decimal  @default(0) @db.Decimal(18, 4)
+  cacheUnitCost        Decimal  @default(0) @db.Decimal(18, 4)
+  updatedAt            DateTime @updatedAt
+
+  wbsItem  WbsItem      @relation(fields: [wbsItemId], references: [id], onDelete: Cascade)
+  template ApuTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
+  details  ApuDetail[]
+
+  @@map("apu_headers")
+}
+
+model ApuDetail {
+  id            String            @id @default(cuid())
+  apuHeaderId   String
+  resourceId    String
+  category      ResourceCategory // = resource.category (inmutable), desnormalizado para SUMIF
+  quantityMode  ApuQuantityMode
+  crew          Decimal?          @db.Decimal(10, 4) // cuadrilla (CUADRILLA)
+  quantity      Decimal?          @db.Decimal(18, 6) // cantidad ingresada (CANTIDAD_FIJA)
+  wastePct      Decimal           @default(0) @db.Decimal(9, 6)
+  percentBase   ResourceCategory? // PORCENTAJE: categoría base
+  percent       Decimal?          @db.Decimal(9, 6)
+  /// Precio congelado al agregar el recurso; se actualiza solo con "Actualizar precios"
+  unitPrice     Decimal           @db.Decimal(24, 10)
+  sortOrder     Int               @default(0)
+  cacheQuantity Decimal           @default(0) @db.Decimal(18, 6)
+  cachePartial  Decimal           @default(0) @db.Decimal(18, 4)
+
+  apuHeader ApuHeader @relation(fields: [apuHeaderId], references: [id], onDelete: Cascade)
+  resource  Resource  @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+
+  @@index([apuHeaderId, sortOrder])
+  @@index([resourceId])
+  @@map("apu_details")
+}
+
+/// Workflow de aprobación con firma digital (hash SHA-256 del snapshot firmado).
+model QuoteApproval {
+  id            String           @id @default(cuid())
+  quoteId       String
+  stage         ApprovalStage
+  decision      ApprovalDecision @default(PENDIENTE)
+  approverId    String?
+  decidedAt     DateTime?
+  comments      String?
+  signedTotal   Decimal?         @db.Decimal(18, 4)
+  /// SHA-256 del snapshot del motor (partidas + resumen) al firmar; las 3 etapas
+  /// deben coincidir entre sí y con ProjectQuote.lockedSnapshot.
+  contentHash   String?          @db.Char(64)
+  /// SHA-256 de approvalSignaturePayload(); se verifica recalculándolo.
+  signatureHash String?          @db.Char(64)
+
+  quote    ProjectQuote @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  approver User?        @relation(fields: [approverId], references: [id], onDelete: Restrict)
+
+  @@unique([quoteId, stage])
+  @@map("quote_approvals")
+}
+
+/// PDFs (Cotización/FCC/OC) y Excel generados, con hash para verificar integridad.
+model GeneratedDocument {
+  id                String       @id @default(cuid())
+  type              DocumentType
+  quoteId           String?
+  purchaseOrderId   String?
+  requisitionId     String?
+  fileName          String
+  storageKey        String
+  sha256            String       @db.Char(64)
+  showCostBreakdown Boolean      @default(false)
+  generatedById     String
+  createdAt         DateTime     @default(now())
+
+  quote         ProjectQuote?        @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  purchaseOrder PurchaseOrder?       @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  requisition   PurchaseRequisition? @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+  generatedBy   User                 @relation(fields: [generatedById], references: [id], onDelete: Restrict)
+
+  @@index([quoteId])
+  @@map("generated_documents")
+}
+
+// -----------------------------------------------------------------------------
+//  5. LOGÍSTICA Y ABASTECIMIENTO (MM)
+// -----------------------------------------------------------------------------
+
+/// SolPed. Si isAutoGenerated, nace de la "Explosión de Insumos"
+/// (engine/consolidation.ts) de una cotización aprobada / OT.
+model PurchaseRequisition {
+  id              String            @id @default(cuid())
+  number          String            @unique // SP-26-0001
+  quoteId         String?
+  workOrderId     String?
+  status          RequisitionStatus @default(BORRADOR)
+  isAutoGenerated Boolean           @default(false)
+  requestedById   String
+  requiredDate    DateTime?         @db.Date
+  notes           String?
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  quote          ProjectQuote?             @relation(fields: [quoteId], references: [id], onDelete: Restrict)
+  workOrder      WorkOrder?                @relation(fields: [workOrderId], references: [id], onDelete: Restrict)
+  requestedBy    User                      @relation("RequisitionRequestedBy", fields: [requestedById], references: [id], onDelete: Restrict)
+  lines          PurchaseRequisitionLine[]
+  reviews        SupplierQuoteReview[]
+  purchaseOrders PurchaseOrder[]
+  documents      GeneratedDocument[]
+
+  @@index([status])
+  @@map("purchase_requisitions")
+}
+
+model PurchaseRequisitionLine {
+  id              String           @id @default(cuid())
+  requisitionId   String
+  resourceId      String
+  category        ResourceCategory
+  requiredQty     Decimal          @db.Decimal(18, 6) // Σ metrado × cantidad APU (SUMIF)
+  stockAvailable  Decimal          @default(0) @db.Decimal(18, 6)
+  onOrderQty      Decimal          @default(0) @db.Decimal(18, 6) // OCs emitidas no recibidas
+  toPurchaseQty   Decimal          @db.Decimal(18, 6) // max(0, req − stock − en tránsito)
+  unitPrice       Decimal          @db.Decimal(18, 4) // precio de lista vigente
+  estimatedTotal  Decimal          @db.Decimal(18, 4)
+  /// [{ wbsItemId, code, quantity }] → trazabilidad partida → insumo
+  sourceBreakdown Json?
+  cacheOrderedQty Decimal          @default(0) @db.Decimal(18, 6)
+
+  requisition   PurchaseRequisition @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+  resource      Resource            @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  quoteLines    SupplierQuoteLine[]
+  purchaseLines PurchaseOrderLine[]
+
+  @@unique([requisitionId, resourceId])
+  @@map("purchase_requisition_lines")
+}
+
+/// Cuadro comparativo de cotizaciones de proveedores.
+model SupplierQuoteReview {
+  id            String                    @id @default(cuid())
+  requisitionId String
+  title         String
+  status        SupplierQuoteReviewStatus @default(ABIERTA)
+  criteria      String? // precio, plazo, garantía, condiciones…
+  decidedAt     DateTime?
+  createdAt     DateTime                  @default(now())
+
+  requisition    PurchaseRequisition @relation(fields: [requisitionId], references: [id], onDelete: Cascade)
+  supplierQuotes SupplierQuote[]
+
+  @@map("supplier_quote_reviews")
+}
+
+model SupplierQuote {
+  id           String    @id @default(cuid())
+  reviewId     String
+  supplierId   String
+  reference    String? // N° de cotización del proveedor
+  quoteDate    DateTime  @db.Date
+  validUntil   DateTime? @db.Date
+  currency     Currency  @default(PEN)
+  paymentTerms String?
+  deliveryDays Int?
+  subtotal     Decimal   @default(0) @db.Decimal(18, 4)
+  isAwarded    Boolean   @default(false)
+
+  review         SupplierQuoteReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  supplier       Supplier            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  lines          SupplierQuoteLine[]
+  purchaseOrders PurchaseOrder[]
+
+  @@unique([reviewId, supplierId])
+  @@map("supplier_quotes")
+}
+
+model SupplierQuoteLine {
+  id                String  @id @default(cuid())
+  supplierQuoteId   String
+  requisitionLineId String
+  quantity          Decimal @db.Decimal(18, 6)
+  unitPrice         Decimal @db.Decimal(18, 4)
+  brandOffered      String?
+  notes             String?
+
+  supplierQuote   SupplierQuote           @relation(fields: [supplierQuoteId], references: [id], onDelete: Cascade)
+  requisitionLine PurchaseRequisitionLine @relation(fields: [requisitionLineId], references: [id], onDelete: Cascade)
+
+  @@unique([supplierQuoteId, requisitionLineId])
+  @@map("supplier_quote_lines")
+}
+
+model PurchaseOrder {
+  id              String              @id @default(cuid())
+  number          String              @unique // OC-26-0001
+  supplierId      String
+  requisitionId   String?
+  supplierQuoteId String?
+  workOrderId     String?
+  warehouseId     String // almacén de destino
+  status          PurchaseOrderStatus @default(BORRADOR)
+  currency        Currency            @default(PEN)
+  exchangeRate    Decimal?            @db.Decimal(10, 4)
+  issueDate       DateTime            @default(now()) @db.Date
+  deliveryDate    DateTime?           @db.Date
+  paymentTerms    String?
+  subtotal        Decimal             @default(0) @db.Decimal(18, 4)
+  tax             Decimal             @default(0) @db.Decimal(18, 4)
+  total           Decimal             @default(0) @db.Decimal(18, 4)
+  notes           String?
+  createdById     String
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  supplier      Supplier             @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  requisition   PurchaseRequisition? @relation(fields: [requisitionId], references: [id], onDelete: Restrict)
+  supplierQuote SupplierQuote?       @relation(fields: [supplierQuoteId], references: [id], onDelete: SetNull)
+  workOrder     WorkOrder?           @relation(fields: [workOrderId], references: [id], onDelete: Restrict)
+  warehouse     Warehouse            @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  createdBy     User                 @relation("PurchaseOrderCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  lines         PurchaseOrderLine[]
+  documents     GeneratedDocument[]
+
+  @@index([status])
+  @@index([supplierId, issueDate])
+  @@map("purchase_orders")
+}
+
+model PurchaseOrderLine {
+  id                String  @id @default(cuid())
+  purchaseOrderId   String
+  resourceId        String
+  requisitionLineId String?
+  quantity          Decimal @db.Decimal(18, 6)
+  unitPrice         Decimal @db.Decimal(18, 4)
+  lineTotal         Decimal @db.Decimal(18, 4)
+  receivedQty       Decimal @default(0) @db.Decimal(18, 6)
+
+  purchaseOrder   PurchaseOrder            @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  resource        Resource                 @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  requisitionLine PurchaseRequisitionLine? @relation(fields: [requisitionLineId], references: [id], onDelete: SetNull)
+  receipts        InventoryMovement[]
+
+  @@index([purchaseOrderId])
+  @@map("purchase_order_lines")
+}
+
+model Warehouse {
+  id          String        @id @default(cuid())
+  code        String        @unique
+  name        String
+  type        WarehouseType
+  workOrderId String?       @unique // almacén de obra asociado a una OT
+  address     String?
+  isActive    Boolean       @default(true)
+
+  workOrder         WorkOrder?          @relation(fields: [workOrderId], references: [id], onDelete: SetNull)
+  stockItems        StockItem[]
+  movements         InventoryMovement[]
+  reservations      Reservation[]
+  purchaseOrders    PurchaseOrder[]
+  dailyLogMaterials DailyLogMaterial[]
+
+  @@map("warehouses")
+}
+
+/// Stock físico vigente por almacén y recurso (costo promedio ponderado). Se
+/// actualiza en la misma transacción que inserta el InventoryMovement, con la
+/// fila bloqueada (FOR UPDATE). Reservado = Σ reservas ACTIVAS pendientes;
+/// disponible = físico − reservado. CHECK quantity >= 0 en la base de datos.
+model StockItem {
+  warehouseId String
+  resourceId  String
+  quantity    Decimal  @default(0) @db.Decimal(18, 6)
+  avgCost     Decimal  @default(0) @db.Decimal(18, 4)
+  /// Ubicación física (estante / nivel), p. ej. "PC01.01.A"
+  location    String?
+  updatedAt   DateTime @updatedAt
+
+  warehouse Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  resource  Resource  @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+
+  @@id([warehouseId, resourceId])
+  @@map("inventory_balances")
+}
+
+/// Reserva de stock para una OT (nace al adjudicar la cotización). Pendiente de
+/// entrega = quantity − issuedQty; cada despacho a la OT la consume.
+model Reservation {
+  id          String            @id @default(cuid())
+  workOrderId String
+  warehouseId String
+  resourceId  String
+  quantity    Decimal           @db.Decimal(18, 6)
+  issuedQty   Decimal           @default(0) @db.Decimal(18, 6)
+  status      ReservationStatus @default(ACTIVA)
+  createdById String
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+
+  workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  warehouse Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  resource  Resource  @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  createdBy User      @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@unique([workOrderId, warehouseId, resourceId])
+  @@index([warehouseId, resourceId, status])
+  @@map("stock_reservations")
+}
+
+/// Kardex valorizado (solo INSERT; las correcciones se hacen con ajustes).
+model InventoryMovement {
+  id                  String       @id @default(cuid())
+  warehouseId         String
+  resourceId          String
+  type                MovementType
+  quantity            Decimal      @db.Decimal(18, 6) // siempre positiva; el signo lo da `type`
+  unitCost            Decimal      @db.Decimal(18, 4)
+  totalCost           Decimal      @db.Decimal(18, 4)
+  balanceQty          Decimal      @db.Decimal(18, 6) // saldo después del movimiento
+  balanceAvgCost      Decimal      @db.Decimal(18, 4)
+  purchaseOrderLineId String?
+  workOrderId         String?
+  wbsItemId           String? // imputación de costo de la salida a campo
+  transferGroupId     String? // enlaza salida/ingreso de una transferencia
+  documentRef         String? // guía de remisión, vale de salida…
+  notes               String?
+  movedAt             DateTime     @default(now())
+  createdById         String
+
+  warehouse         Warehouse          @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  resource          Resource           @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  purchaseOrderLine PurchaseOrderLine? @relation(fields: [purchaseOrderLineId], references: [id], onDelete: Restrict)
+  workOrder         WorkOrder?         @relation(fields: [workOrderId], references: [id], onDelete: Restrict)
+  wbsItem           WbsItem?           @relation(fields: [wbsItemId], references: [id], onDelete: Restrict)
+  createdBy         User               @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  dailyLogMaterial  DailyLogMaterial?
+
+  @@index([warehouseId, resourceId, movedAt])
+  @@index([workOrderId])
+  @@map("inventory_movements")
+}
+
+// -----------------------------------------------------------------------------
+//  6. OPERACIONES Y MANTENIMIENTO (PM)
+// -----------------------------------------------------------------------------
+
+/// OT derivada de una cotización ADJUDICADA (1:1) o creada para mantenimiento.
+model WorkOrder {
+  id                 String          @id @default(cuid())
+  number             String          @unique // OT-26-0001
+  quoteId            String?         @unique
+  type               WorkOrderType
+  status             WorkOrderStatus @default(PLANIFICADA)
+  title              String
+  description        String?         @db.Text
+  functionalLocation String? // ubicación técnica (planta / área)
+  equipmentTag       String? // TAG del equipo del cliente
+  priority           Int             @default(3) // 1 = urgente … 5 = baja
+  plannedStart       DateTime?       @db.Date
+  plannedEnd         DateTime?       @db.Date
+  actualStart        DateTime?       @db.Date
+  actualEnd          DateTime?       @db.Date
+  residentId         String?
+  /// Supervisor de campo: registra los partes diarios de esta OT (ve solo sus OT asignadas)
+  supervisorId       String?
+  /// Calendario laboral del cronograma (el de la cotización al adjudicar)
+  calendarId         String?
+  budgetDirectCost   Decimal         @default(0) @db.Decimal(18, 4) // línea base del presupuesto
+  budgetLaborHours   Decimal         @default(0) @db.Decimal(18, 4)
+  /// Facturación al cliente (Finanzas): cierra el ciclo Cotizada → … → Facturada
+  invoicedAt         DateTime?       @db.Date
+  invoiceRef         String?
+  createdAt          DateTime        @default(now())
+  updatedAt          DateTime        @updatedAt
+
+  quote           ProjectQuote?         @relation(fields: [quoteId], references: [id], onDelete: Restrict)
+  resident        User?                 @relation("WorkOrderResident", fields: [residentId], references: [id], onDelete: SetNull)
+  supervisor      User?                 @relation("WorkOrderSupervisor", fields: [supervisorId], references: [id], onDelete: SetNull)
+  calendar        WorkCalendar?         @relation(fields: [calendarId], references: [id], onDelete: SetNull)
+  warehouse       Warehouse?
+  reservations    Reservation[]
+  tasks           WorkOrderTask[]
+  dailyLogs       DailyWorkLog[]
+  requisitions    PurchaseRequisition[]
+  purchaseOrders  PurchaseOrder[]
+  movements       InventoryMovement[]
+  sCurve          SCurveSnapshot[]
+  baselines       ScheduleBaseline[]
+  assignments     Assignment[]
+  attendance      AttendanceRecord[]
+  safetyFile      SafetyFile?
+  ipercRows       IpercRow[]
+  workPermits     WorkPermit[]
+  safetyAnalyses  SafetyAnalysis[]
+  safetyTalks     SafetyTalk[]
+  procedureAcks   ProcedureAck[]
+  equipmentOnSite Equipment[]           @relation("EquipmentOnSite")
+
+  @@index([status])
+  @@index([supervisorId])
+  @@map("work_orders")
+}
+
+/// Partida de la OT: línea base de costo (copiada del presupuesto) y programación
+/// vigente del cronograma (duración = metrado / (rendimiento × cuadrillas)).
+model WorkOrderTask {
+  id                String    @id @default(cuid())
+  workOrderId       String
+  wbsItemId         String
+  sortOrder         Int       @default(0)
+  plannedQty        Decimal   @db.Decimal(18, 6)
+  plannedLaborHours Decimal   @db.Decimal(18, 4)
+  plannedCost       Decimal   @db.Decimal(18, 4)
+  /// Rendimiento diario del APU (und/día); null: partida a precio directo (duración manual)
+  dailyOutput       Decimal?  @db.Decimal(18, 6)
+  crews             Int       @default(1)
+  /// Días hábiles de la partida (calculados o fijados a mano)
+  durationDays      Int       @default(1)
+  plannedStart      DateTime? @db.Date
+  plannedEnd        DateTime? @db.Date
+  cacheExecutedQty  Decimal   @default(0) @db.Decimal(18, 6)
+  cacheActualHours  Decimal   @default(0) @db.Decimal(18, 4)
+  cacheActualCost   Decimal   @default(0) @db.Decimal(18, 4)
+
+  workOrder    WorkOrder        @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  wbsItem      WbsItem          @relation(fields: [wbsItemId], references: [id], onDelete: Restrict)
+  predecessors TaskDependency[] @relation("DependencySuccessor")
+  successors   TaskDependency[] @relation("DependencyPredecessor")
+
+  @@unique([workOrderId, wbsItemId])
+  @@map("work_order_tasks")
+}
+
+/// Dependencia del cronograma entre dos partidas de la misma OT (desfase en días hábiles).
+model TaskDependency {
+  id            String         @id @default(cuid())
+  predecessorId String
+  successorId   String
+  type          DependencyType @default(FS)
+  lagDays       Int            @default(0)
+
+  predecessor WorkOrderTask @relation("DependencyPredecessor", fields: [predecessorId], references: [id], onDelete: Cascade)
+  successor   WorkOrderTask @relation("DependencySuccessor", fields: [successorId], references: [id], onDelete: Cascade)
+
+  @@unique([predecessorId, successorId])
+  @@index([successorId])
+  @@map("task_dependencies")
+}
+
+/// Línea base contractual del cronograma: se fija al adjudicar y no se modifica
+/// (trigger de solo inserción). Una reprogramación cambia las fechas vigentes de
+/// WorkOrderTask; la Curva S planificada (PV) siempre se mide contra esta línea base.
+model ScheduleBaseline {
+  id           String   @id @default(cuid())
+  workOrderId  String
+  version      Int      @default(1)
+  calendarName String?
+  weekendMask  String   @db.Char(7)
+  /// Feriados dentro del plazo [{date, name}]
+  holidays     Json
+  startDate    DateTime @db.Date
+  endDate      DateTime @db.Date
+  workingDays  Int
+  budgetCost   Decimal  @db.Decimal(18, 4)
+  notes        String?
+  fixedAt      DateTime @default(now())
+  fixedById    String
+
+  workOrder WorkOrder              @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  fixedBy   User                   @relation(fields: [fixedById], references: [id], onDelete: Restrict)
+  tasks     ScheduleBaselineTask[]
+
+  @@unique([workOrderId, version])
+  @@map("schedule_baselines")
+}
+
+model ScheduleBaselineTask {
+  id           String   @id @default(cuid())
+  baselineId   String
+  wbsItemId    String
+  sortOrder    Int      @default(0)
+  code         String
+  description  String
+  unit         String?
+  plannedQty   Decimal  @db.Decimal(18, 6)
+  dailyOutput  Decimal? @db.Decimal(18, 6)
+  crews        Int      @default(1)
+  durationDays Int
+  plannedStart DateTime @db.Date
+  plannedEnd   DateTime @db.Date
+  plannedCost  Decimal  @db.Decimal(18, 4)
+  /// Códigos de las partidas predecesoras (FS) al fijar la línea base
+  predecessors String[]
+
+  baseline ScheduleBaseline @relation(fields: [baselineId], references: [id], onDelete: Cascade)
+  wbsItem  WbsItem          @relation(fields: [wbsItemId], references: [id], onDelete: Restrict)
+
+  @@unique([baselineId, wbsItemId])
+  @@map("schedule_baseline_tasks")
+}
+
+/// Parte diario / Informe Diario de Obra (uno por OT, fecha y turno).
+///   BORRADOR (supervisor) ─enviar─► ENVIADO ─aprobar─► APROBADO (cuenta en la Curva S, genera la salida de materiales y el tareo)
+///                                         └─observar─► OBSERVADO ─corregir y reenviar─► ENVIADO
+model DailyWorkLog {
+  id               String           @id @default(cuid())
+  /// PD-AA-NNNN (null en los partes anteriores a la numeración)
+  number           String?          @unique
+  workOrderId      String
+  logDate          DateTime         @db.Date
+  shift            Shift            @default(DIA)
+  /// Horario del turno "07:30" – "17:30"
+  shiftStart       String?          @db.VarChar(5)
+  shiftEnd         String?          @db.VarChar(5)
+  status           DailyLogStatus   @default(BORRADOR)
+  reportedById     String
+  submittedAt      DateTime?
+  approvedById     String?
+  approvedAt       DateTime?
+  /// Observación del revisor (al devolver el parte) y quién lo revisó
+  reviewNote       String?          @db.Text
+  reviewedById     String?
+  reviewedAt       DateTime?
+  weather          String?
+  /// Resumen ejecutivo: actividades principales del día
+  summary          String?          @db.Text
+  /// Interferencias y restricciones del día (permisos, accesos, paradas de planta, lluvia…)
+  interferences    String?          @db.Text
+  /// Charla de 5 minutos SSOMA
+  talkTopic        String?
+  talkAttendees    Int?
+  /// Verificación SSOMA del turno: ATS (análisis de trabajo seguro) y PETAR (permiso de trabajo de alto riesgo)
+  atsCheck         SafetyCheck?
+  petarCheck       SafetyCheck?
+  safetyNotes      String?          @db.Text // SSOMA: condiciones de seguridad y observaciones
+  /// Ocurrencias e incidentes (accidentes, incidentes, actos o condiciones subestándar)
+  incidents        String?          @db.Text
+  notes            String?          @db.Text
+  // --- Informe diario de campo (formato SAT-CPP-IF-1026-003) --------------------------
+  /// TAG / equipo intervenido (por defecto el de la OT)
+  equipmentTag     String?
+  maintenanceType  MaintenanceType?
+  workshop         Workshop?
+  /// Checklist rápido de condiciones (Sí / No; null = sin responder)
+  equipmentRunning Boolean?
+  lotoExecuted     Boolean?
+  toolsComplete    Boolean?
+  sparesAvailable  Boolean?
+  /// Actividades ejecutadas, en orden (lista numerada): string[]
+  activities       Json?
+  /// Observaciones y hallazgos técnicos
+  findings         String?          @db.Text
+  /// Mediciones / pruebas (opcional): [{ item, unit, value, reference?, error? }]
+  measurements     Json?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  workOrder  WorkOrder           @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  reportedBy User                @relation("DailyLogReporter", fields: [reportedById], references: [id], onDelete: Restrict)
+  approvedBy User?               @relation("DailyLogApprover", fields: [approvedById], references: [id], onDelete: Restrict)
+  reviewedBy User?               @relation("DailyLogReviewer", fields: [reviewedById], references: [id], onDelete: Restrict)
+  progress   DailyLogProgress[]
+  labor      DailyLogLabor[]
+  equipment  DailyLogEquipment[]
+  materials  DailyLogMaterial[]
+  photos     DailyLogPhoto[]
+  attendance AttendanceRecord[]
+
+  @@unique([workOrderId, logDate, shift])
+  @@map("daily_work_logs")
+}
+
+/// Evidencia fotográfica del parte (máx. 6, JPEG comprimido en el navegador).
+/// Archivo en storage/evidencias/<OT>/<fecha>/; `url` es la ruta protegida que la sirve.
+model DailyLogPhoto {
+  id           String   @id
+  dailyLogId   String
+  sortOrder    Int      @default(0)
+  /// Pie de foto / descripción técnica (obligatorio)
+  caption      String   @db.Text
+  fileKey      String
+  url          String
+  mimeType     String
+  sizeBytes    Int
+  width        Int
+  height       Int
+  sha256       String   @db.Char(64)
+  uploadedById String
+  createdAt    DateTime @default(now())
+
+  dailyLog   DailyWorkLog @relation(fields: [dailyLogId], references: [id], onDelete: Cascade)
+  uploadedBy User         @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@index([dailyLogId, sortOrder])
+  @@map("daily_log_photos")
+}
+
+model DailyLogProgress {
+  id          String  @id @default(cuid())
+  dailyLogId  String
+  wbsItemId   String
+  executedQty Decimal @db.Decimal(18, 6)
+  notes       String?
+
+  dailyLog DailyWorkLog @relation(fields: [dailyLogId], references: [id], onDelete: Cascade)
+  wbsItem  WbsItem      @relation(fields: [wbsItemId], references: [id], onDelete: Restrict)
+
+  @@unique([dailyLogId, wbsItemId])
+  @@map("daily_log_progress")
+}
+
+/// Horas hombre reales (normales + sobretiempo 25 % / 35 %) vs. cotizadas.
+model DailyLogLabor {
+  id              String  @id @default(cuid())
+  dailyLogId      String
+  resourceId      String // cargo (LaborRate)
+  wbsItemId       String?
+  /// Trabajador de la ficha de RRHH (headcount = 1); null: cuadrilla genérica por cargo
+  employeeId      String?
+  workerName      String?
+  headcount       Int     @default(1)
+  normalHours     Decimal @default(0) @db.Decimal(6, 2)
+  overtime25Hours Decimal @default(0) @db.Decimal(6, 2)
+  overtime35Hours Decimal @default(0) @db.Decimal(6, 2)
+  cacheCost       Decimal @default(0) @db.Decimal(18, 4)
+
+  dailyLog DailyWorkLog @relation(fields: [dailyLogId], references: [id], onDelete: Cascade)
+  resource Resource     @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  wbsItem  WbsItem?     @relation(fields: [wbsItemId], references: [id], onDelete: Restrict)
+  employee Employee?    @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+
+  @@index([dailyLogId])
+  @@index([employeeId])
+  @@map("daily_log_labor")
+}
+
+model DailyLogEquipment {
+  id             String  @id @default(cuid())
+  dailyLogId     String
+  resourceId     String
+  wbsItemId      String?
+  operatingHours Decimal @default(0) @db.Decimal(6, 2)
+  standbyHours   Decimal @default(0) @db.Decimal(6, 2)
+  cacheCost      Decimal @default(0) @db.Decimal(18, 4)
+
+  dailyLog DailyWorkLog @relation(fields: [dailyLogId], references: [id], onDelete: Cascade)
+  resource Resource     @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  wbsItem  WbsItem?     @relation(fields: [wbsItemId], references: [id], onDelete: Restrict)
+
+  @@index([dailyLogId])
+  @@map("daily_log_equipment")
+}
+
+/// Consumo de materiales; al aprobar el parte genera la SALIDA_CAMPO en Kardex.
+model DailyLogMaterial {
+  id                  String  @id @default(cuid())
+  dailyLogId          String
+  resourceId          String
+  wbsItemId           String?
+  /// Almacén del que sale el material al aprobar el parte
+  warehouseId         String?
+  quantity            Decimal @db.Decimal(18, 6)
+  inventoryMovementId String? @unique
+  cacheCost           Decimal @default(0) @db.Decimal(18, 4)
+
+  dailyLog          DailyWorkLog       @relation(fields: [dailyLogId], references: [id], onDelete: Cascade)
+  resource          Resource           @relation(fields: [resourceId], references: [id], onDelete: Restrict)
+  wbsItem           WbsItem?           @relation(fields: [wbsItemId], references: [id], onDelete: Restrict)
+  warehouse         Warehouse?         @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  inventoryMovement InventoryMovement? @relation(fields: [inventoryMovementId], references: [id], onDelete: Restrict)
+
+  @@index([dailyLogId])
+  @@map("daily_log_materials")
+}
+
+/// Curva S / valor ganado por periodo (acumulados). Recalculada por engine/scurve.ts.
+model SCurveSnapshot {
+  id           String   @id @default(cuid())
+  workOrderId  String
+  periodDate   DateTime @db.Date
+  plannedValue Decimal  @db.Decimal(18, 4) // PV acumulado
+  earnedValue  Decimal  @db.Decimal(18, 4) // EV acumulado
+  actualCost   Decimal  @db.Decimal(18, 4) // AC acumulado
+  plannedPct   Decimal  @db.Decimal(9, 6)
+  actualPct    Decimal  @db.Decimal(9, 6)
+
+  workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+
+  @@unique([workOrderId, periodDate])
+  @@map("s_curve_snapshots")
+}
+
+// -----------------------------------------------------------------------------
+//  7. RECURSOS HUMANOS (HCM): colaboradores, habilitaciones, cuadrillas y tareo
+// -----------------------------------------------------------------------------
+
+/// Cargo / especialidad. `laborResource` lo enlaza con el cargo de mano de obra
+/// de los APU (tarifa de costo y Req. Personal HH de la cotización).
+model JobTitle {
+  id              String   @id @default(cuid())
+  code            String   @unique
+  name            String   @unique
+  specialty       String?
+  laborResourceId String?
+  isActive        Boolean  @default(true)
+  /// Textos de cargo de la planilla que se asignan a este cargo (normalizados:
+  /// mayúsculas, sin tildes). Los recuerda la carga masiva de personal.
+  aliases         String[] @default([])
+
+  laborResource Resource?  @relation(fields: [laborResourceId], references: [id], onDelete: SetNull)
+  employees     Employee[]
+
+  @@map("job_titles")
+}
+
+/// Ficha del colaborador (personal operativo y técnico).
+model Employee {
+  id                    String         @id @default(cuid())
+  /// DNI (8 dígitos) o carné de extranjería
+  dni                   String         @unique @db.VarChar(12)
+  firstName             String
+  lastName              String
+  jobTitleId            String
+  laborRegime           LaborRegime    @default(CONSTRUCCION_CIVIL)
+  /// Tarifa de planilla (jornal); el costo de obra usa la tarifa del cargo en el APU
+  hourlyRate            Decimal        @default(0) @db.Decimal(12, 4)
+  dailyRate             Decimal        @default(0) @db.Decimal(12, 4)
+  phone                 String?
+  email                 String?
+  hireDate              DateTime?      @db.Date
+  /// Seguro Complementario de Trabajo de Riesgo
+  sctrInsurer           String?
+  sctrPolicy            String?
+  sctrExpiry            DateTime?      @db.Date
+  /// Examen médico ocupacional
+  emoDate               DateTime?      @db.Date
+  emoExpiry             DateTime?      @db.Date
+  emoResult             EmoResult?
+  /// Usuario del ERP (p. ej. el supervisor de campo)
+  userId                String?        @unique
+  /// Estado laboral: true = ACTIVO · false = CESADO (baja: sale de cuadrillas y partes)
+  isActive              Boolean        @default(true)
+  notes                 String?        @db.Text
+  // --- Planilla (carga masiva desde la planilla mensual o la ficha) ---
+  /// Fecha de cese; con fecha pasada el colaborador queda CESADO
+  terminationDate       DateTime?      @db.Date
+  /// Sueldo básico mensual (S/)
+  baseSalary            Decimal?       @db.Decimal(12, 2)
+  /// Asignación familiar (Ley 25129) y su monto mensual (S/)
+  familyAllowance       Boolean        @default(false)
+  familyAllowanceAmount Decimal?       @db.Decimal(10, 2)
+  pensionSystem         PensionSystem?
+  /// Solo AFP: comisión sobre el flujo o mixta
+  afpCommission         AfpCommission?
+  /// Código único del SPP (AFP)
+  cuspp                 String?        @db.VarChar(20)
+  bankName              String?        @db.VarChar(80)
+  /// N° de cuenta de abono de haberes (solo dígitos)
+  bankAccount           String?        @db.VarChar(30)
+  createdAt             DateTime       @default(now())
+  updatedAt             DateTime       @updatedAt
+
+  jobTitle      JobTitle           @relation(fields: [jobTitleId], references: [id], onDelete: Restrict)
+  user          User?              @relation(fields: [userId], references: [id], onDelete: SetNull)
+  trainings     EmployeeTraining[]
+  assignments   Assignment[]
+  attendance    AttendanceRecord[]
+  laborEntries  DailyLogLabor[]
+  ppeDeliveries PpeDelivery[]
+  procedureAcks ProcedureAck[]
+
+  @@index([lastName, firstName])
+  @@map("employees")
+}
+
+/// Capacitaciones e inducciones (con vencimiento opcional).
+model EmployeeTraining {
+  id          String       @id @default(cuid())
+  employeeId  String
+  /// INDUCCION: inducción de seguridad (SSOMA) · CAPACITACION: el resto
+  kind        TrainingKind @default(CAPACITACION)
+  name        String
+  provider    String?
+  hours       Decimal?     @db.Decimal(6, 2)
+  completedAt DateTime     @db.Date
+  expiresAt   DateTime?    @db.Date
+  createdAt   DateTime     @default(now())
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId])
+  @@map("employee_trainings")
+}
+
+/// Asignación de un colaborador a la cuadrilla de una OT.
+model Assignment {
+  id           String    @id @default(cuid())
+  employeeId   String
+  workOrderId  String
+  startDate    DateTime  @db.Date
+  endDate      DateTime? @db.Date
+  /// HH previstas para el colaborador en la OT (referencia: Req. Personal HH)
+  plannedHours Decimal   @default(0) @db.Decimal(10, 2)
+  notes        String?
+  releasedAt   DateTime?
+  createdById  String
+  createdAt    DateTime  @default(now())
+
+  employee  Employee  @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  createdBy User      @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([workOrderId])
+  @@index([employeeId])
+  @@map("crew_assignments")
+}
+
+/// Asistencia diaria (tareo). Nace al aprobar el parte diario (source = PARTE) o
+/// se registra a mano (faltas, descansos médicos, vacaciones). En domingos y
+/// feriados todas las horas trabajadas van a `holidayHours`.
+model AttendanceRecord {
+  id              String           @id @default(cuid())
+  employeeId      String
+  date            DateTime         @db.Date
+  workOrderId     String?
+  dailyLogId      String?
+  status          AttendanceStatus @default(PRESENTE)
+  normalHours     Decimal          @default(0) @db.Decimal(6, 2)
+  overtime25Hours Decimal          @default(0) @db.Decimal(6, 2)
+  overtime35Hours Decimal          @default(0) @db.Decimal(6, 2)
+  holidayHours    Decimal          @default(0) @db.Decimal(6, 2)
+  source          String           @default("PARTE")
+  notes           String?
+  createdById     String
+  createdAt       DateTime         @default(now())
+
+  employee  Employee      @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  workOrder WorkOrder?    @relation(fields: [workOrderId], references: [id], onDelete: SetNull)
+  dailyLog  DailyWorkLog? @relation(fields: [dailyLogId], references: [id], onDelete: Cascade)
+  createdBy User          @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([date])
+  @@index([employeeId, date])
+  @@index([dailyLogId])
+  @@map("attendance_records")
+}
+
+// -----------------------------------------------------------------------------
+//  8. BIBLIOTECA TÉCNICA (PETS, instructivos y protocolos cargados por los usuarios)
+// -----------------------------------------------------------------------------
+
+model LibraryDocument {
+  id           String         @id @default(cuid())
+  code         String         @unique
+  title        String
+  specialty    String
+  docType      LibraryDocType
+  version      String         @default("1")
+  description  String?        @db.Text
+  fileKey      String
+  fileName     String
+  mimeType     String
+  sizeBytes    Int
+  sha256       String         @db.Char(64)
+  isActive     Boolean        @default(true)
+  uploadedById String
+  createdAt    DateTime       @default(now())
+
+  uploadedBy User @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@index([specialty, docType])
+  @@map("library_documents")
+}
+
+// -----------------------------------------------------------------------------
+//  9. SEGURIDAD Y SALUD EN EL TRABAJO (SSOMA · Ley 29783 · DS 005-2012-TR)
+// -----------------------------------------------------------------------------
+
+/// PETS / instructivos que aplican a una partida del presupuesto (código de la biblioteca).
+/// source AUTO: sugerido por la descripción de la partida; MANUAL: elegido por el usuario.
+model WbsItemProcedure {
+  wbsItemId     String
+  procedureCode String
+  source        String   @default("MANUAL")
+  createdAt     DateTime @default(now())
+
+  wbsItem WbsItem @relation(fields: [wbsItemId], references: [id], onDelete: Cascade)
+
+  @@id([wbsItemId, procedureCode])
+  @@map("wbs_item_procedures")
+}
+
+/// PETS de una plantilla APU: las partidas armadas con la plantilla los heredan.
+model ApuTemplateProcedure {
+  apuTemplateId String
+  procedureCode String
+  createdAt     DateTime @default(now())
+
+  apuTemplate ApuTemplate @relation(fields: [apuTemplateId], references: [id], onDelete: Cascade)
+
+  @@id([apuTemplateId, procedureCode])
+  @@map("apu_template_procedures")
+}
+
+/// Legajo técnico de seguridad de la obra: se compila al generar la OT (PETS por
+/// partida, PETAR exigidos e IPERC inicial). Recompilable mientras la obra esté abierta.
+model SafetyFile {
+  id           String      @id @default(cuid())
+  workOrderId  String      @unique
+  /// [{ code, version, title, docType, wbsItemIds[] }]
+  procedures   Json
+  /// PETAR que exige la obra (unión de los PETS de alto riesgo)
+  petarTypes   PetarType[]
+  compiledAt   DateTime    @default(now())
+  compiledById String
+  notes        String?     @db.Text
+
+  workOrder  WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  compiledBy User      @relation(fields: [compiledById], references: [id], onDelete: Restrict)
+
+  @@map("safety_files")
+}
+
+/// Matriz IPERC (RM 050-2013-TR): probabilidad = A personas + B procedimientos +
+/// C capacitación + D exposición (1–3 c/u) · severidad 1–3 · nivel = P × S.
+model IpercRow {
+  id               String   @id @default(cuid())
+  workOrderId      String
+  wbsItemId        String?
+  sortOrder        Int      @default(0)
+  activity         String
+  task             String?
+  hazard           String
+  risk             String
+  peopleIdx        Int      @default(2)
+  procedureIdx     Int      @default(1)
+  trainingIdx      Int      @default(2)
+  exposureIdx      Int      @default(2)
+  severity         Int      @default(2)
+  controls         String   @db.Text
+  /// Riesgo residual (con los controles): probabilidad 4–12 y severidad 1–3
+  residualProb     Int?
+  residualSeverity Int?
+  responsible      String?
+  /// Código del PETS que originó la fila (null: agregada a mano)
+  procedureCode    String?
+  updatedAt        DateTime @updatedAt
+
+  workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  wbsItem   WbsItem?  @relation(fields: [wbsItemId], references: [id], onDelete: SetNull)
+
+  @@index([workOrderId, sortOrder])
+  @@map("iperc_rows")
+}
+
+/// PETAR: permiso escrito de trabajo de alto riesgo (por tipo, día y partidas).
+model WorkPermit {
+  id           String       @id @default(cuid())
+  number       String       @unique // PETAR-26-0001
+  workOrderId  String
+  type         PetarType
+  workDate     DateTime     @db.Date
+  startTime    String?      @db.VarChar(5)
+  endTime      String?      @db.VarChar(5)
+  location     String
+  description  String       @db.Text
+  /// Partidas cubiertas (vacío = toda la obra ese día)
+  wbsItemIds   String[]
+  /// Trabajadores autorizados (ids de RR. HH.) y su nombre al emitir
+  workerIds    String[]
+  workers      Json
+  /// [{ key, label, answer: "SI" | "NO" | "NA" }] condiciones críticas verificadas
+  checklist    Json
+  /// EPP específico verificado (arnés de doble línea, careta, detector de tensión…)
+  ppe          String[]
+  status       PermitStatus @default(BORRADOR)
+  authorizedAt DateTime?
+  closedAt     DateTime?
+  closeNote    String?
+  createdById  String
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  createdBy User      @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([workOrderId, workDate])
+  @@map("work_permits")
+}
+
+/// ATS: análisis de trabajo seguro de la cuadrilla antes de iniciar la tarea.
+model SafetyAnalysis {
+  id          String   @id @default(cuid())
+  number      String   @unique // ATS-26-0001
+  workOrderId String
+  workDate    DateTime @db.Date
+  shift       Shift    @default(DIA)
+  wbsItemId   String?
+  activity    String
+  location    String?
+  /// [{ step, hazards, controls }]
+  steps       Json
+  ppe         String[]
+  workerIds   String[]
+  workers     Json
+  createdById String
+  createdAt   DateTime @default(now())
+
+  workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  createdBy User      @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([workOrderId, workDate])
+  @@map("safety_analyses")
+}
+
+/// Charla de 5 minutos (una por OT, día y turno): el parte diario la exige.
+model SafetyTalk {
+  id            String   @id @default(cuid())
+  workOrderId   String
+  talkDate      DateTime @db.Date
+  shift         Shift    @default(DIA)
+  topic         String
+  speaker       String
+  durationMin   Int      @default(5)
+  attendeeIds   String[]
+  attendees     Json
+  attendeeCount Int      @default(0)
+  notes         String?  @db.Text
+  createdById   String
+  createdAt     DateTime @default(now())
+
+  workOrder WorkOrder @relation(fields: [workOrderId], references: [id], onDelete: Cascade)
+  createdBy User      @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@unique([workOrderId, talkDate, shift])
+  @@map("safety_talks")
+}
+
+/// Inspección pre-uso de equipos y herramientas con la cinta de color del mes.
+/// NO_APTO retira el equipo (EN_MANTENIMIENTO) y bloquea su despacho a obra.
+model ToolInspection {
+  id          String           @id @default(cuid())
+  resourceId  String
+  inspectedOn DateTime         @db.Date
+  /// Periodo de la cinta: "2026-11"
+  period      String           @db.VarChar(7)
+  color       String
+  result      InspectionResult
+  /// [{ key, label, ok: boolean | null }]
+  checklist   Json
+  notes       String?
+  inspectorId String
+  createdAt   DateTime         @default(now())
+
+  resource  Resource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  inspector User     @relation(fields: [inspectorId], references: [id], onDelete: Restrict)
+
+  @@index([resourceId, period])
+  @@map("tool_inspections")
+}
+
+/// Entrega de EPP al trabajador (con su firma de recepción).
+model PpeDelivery {
+  id            String   @id @default(cuid())
+  employeeId    String
+  deliveredOn   DateTime @db.Date
+  /// INGRESO · REPOSICION · DETERIORO · PERDIDA
+  reason        String
+  /// [{ item, qty, size }]
+  items         Json
+  notes         String?
+  deliveredById String
+  createdAt     DateTime @default(now())
+
+  employee    Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  deliveredBy User     @relation(fields: [deliveredById], references: [id], onDelete: Restrict)
+
+  @@index([employeeId, deliveredOn])
+  @@map("ppe_deliveries")
+}
+
+/// Difusión de un PETS: el trabajador declara haberlo recibido y entendido (firma).
+model ProcedureAck {
+  id               String   @id @default(cuid())
+  procedureCode    String
+  procedureVersion String
+  employeeId       String
+  workOrderId      String?
+  ackDate          DateTime @db.Date
+  instructorId     String
+  createdAt        DateTime @default(now())
+
+  employee   Employee   @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  workOrder  WorkOrder? @relation(fields: [workOrderId], references: [id], onDelete: SetNull)
+  instructor User       @relation(fields: [instructorId], references: [id], onDelete: Restrict)
+
+  @@unique([procedureCode, procedureVersion, employeeId])
+  @@index([employeeId])
+  @@map("procedure_acks")
+}
+
+/// Firma manuscrita digital (trazo en pantalla táctil, PNG) de un registro SSOMA.
+/// entity: WorkPermit · SafetyAnalysis · SafetyTalk · PpeDelivery · ProcedureAck
+model SafetySignature {
+  id         String        @id @default(cuid())
+  entity     String
+  entityId   String
+  role       SignatureRole
+  signerName String
+  userId     String?
+  employeeId String?
+  /// PNG del trazo (≤ 200 KB)
+  image      Bytes
+  sha256     String        @db.Char(64)
+  signedAt   DateTime      @default(now())
+
+  @@unique([entity, entityId, role, signerName])
+  @@index([entity, entityId])
+  @@map("safety_signatures")
+}
+
+/// Importación masiva del inventario (Excel institucional): trazabilidad del lote.
+model InventoryImport {
+  id          String   @id @default(cuid())
+  number      String   @unique // INV-26-0001
+  warehouseId String
+  fileName    String
+  sha256      String   @db.Char(64)
+  /// { rows, materials, equipment, created, movements, skipped }
+  summary     Json
+  createdById String
+  createdAt   DateTime @default(now())
+
+  createdBy User @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@map("inventory_imports")
+}
+
+/// Carga masiva de personal desde la planilla mensual (Excel). Traza del lote:
+/// archivo, huella SHA-256, hoja leída y resumen (creados, actualizados, cesados…).
+model EmployeeImport {
+  id          String   @id @default(cuid())
+  number      String   @unique // PER-26-0001
+  fileName    String
+  sha256      String   @db.Char(64)
+  sheet       String
+  /// { rows, created, updated, unchanged, ceased, jobTitlesCreated, skipped }
+  summary     Json
+  createdById String
+  createdAt   DateTime @default(now())
+
+  createdBy User @relation(fields: [createdById], references: [id], onDelete: Restrict)
+
+  @@index([sha256])
+  @@map("employee_imports")
+}
+
+// -----------------------------------------------------------------------------
+//  COTIZACIONES: TDR (términos de referencia) y visita técnica en campo
+//  Se registran en una revisión y se muestran en todas las revisiones del mismo código.
+// -----------------------------------------------------------------------------
+
+/// TDR / bases de licitación (PDF, Word o Excel). Archivo en storage/tdr/<quoteId>/.
+model QuoteTdrDocument {
+  id            String         @id @default(cuid())
+  quoteId       String
+  fileName      String
+  fileKey       String
+  mimeType      String
+  sizeBytes     Int
+  sha256        String         @db.Char(64)
+  parseStatus   TdrParseStatus
+  parseMessage  String?
+  /// Texto extraído (para revisar y buscar)
+  extractedText String?        @db.Text
+  /// Análisis asistido, editable: { items: [{ code, description, unit, quantity }], term: { days, dayType, text } | null, conditions: [{ topic, text }], reviewedAt, reviewedBy }
+  analysis      Json?
+  uploadedById  String
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  quote      ProjectQuote @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  uploadedBy User         @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@index([quoteId])
+  @@map("quote_tdr_documents")
+}
+
+/// Visita técnica en campo previa a la cotización: antecedente para costear rendimientos y cuadrillas.
+model FieldVisit {
+  id                String   @id @default(cuid())
+  quoteId           String
+  visitDate         DateTime @db.Date
+  /// Personal de SAT que asistió (nombres): string[]
+  attendees         Json
+  /// Contacto del cliente en planta
+  clientContact     String?
+  clientContactRole String?
+  /// Condiciones encontradas
+  accessibility     String?  @db.Text
+  interferences     String?  @db.Text
+  needsScaffold     Boolean  @default(false)
+  needsManlift      Boolean  @default(false)
+  needsLoto         Boolean  @default(false)
+  needsPetar        Boolean  @default(false)
+  /// Otros permisos o requerimientos especiales (espacio confinado, trabajo en caliente…)
+  otherRequirements String?  @db.Text
+  /// Observaciones generales de la visita
+  notes             String?  @db.Text
+  createdById       String
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  quote     ProjectQuote      @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  createdBy User              @relation(fields: [createdById], references: [id], onDelete: Restrict)
+  photos    FieldVisitPhoto[]
+
+  @@index([quoteId])
+  @@map("field_visits")
+}
+
+/// Foto de la visita técnica (máx. 6, comprimida en el navegador). Archivo en storage/visitas/<quoteId>/.
+model FieldVisitPhoto {
+  id           String   @id
+  visitId      String
+  sortOrder    Int      @default(0)
+  caption      String   @db.Text
+  fileKey      String
+  mimeType     String
+  sizeBytes    Int
+  width        Int
+  height       Int
+  sha256       String   @db.Char(64)
+  uploadedById String
+  createdAt    DateTime @default(now())
+
+  visit      FieldVisit @relation(fields: [visitId], references: [id], onDelete: Cascade)
+  uploadedBy User       @relation(fields: [uploadedById], references: [id], onDelete: Restrict)
+
+  @@index([visitId, sortOrder])
+  @@map("field_visit_photos")
+}
