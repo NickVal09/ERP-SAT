@@ -30,6 +30,7 @@ import { cn, fmt } from "@/lib/utils";
 import { LOGO_ACCEPT, MAX_LOGO_BYTES } from "@/lib/fcc/logo-limits";
 import type { CommercialTerms, CompanyProfile } from "@/lib/validation/documents";
 import type { FccPageData } from "@/server/documents/fcc.queries";
+import { endDateFor } from "@/lib/quotes/new-quote";
 
 type ActionResult = { ok: true; message: string; documentId?: string } | { ok: false; error: string };
 
@@ -316,6 +317,21 @@ function TermsForm({ data, pending, onSave }: { data: FccPageData; pending: bool
           <Input value={terms.location} onChange={(e) => set("location", e.target.value)} disabled={disabled} maxLength={200} />
         </label>
         <div className="grid grid-cols-2 gap-2">
+          <label className="space-y-1 text-xs font-medium">
+            Inicio previsto
+            <Input
+              type="date"
+              value={terms.startDate ?? ""}
+              onChange={(e) => set("startDate", e.target.value || null)}
+              disabled={disabled}
+              className="tabular-nums"
+            />
+            <span className="block font-normal text-muted-foreground">
+              {terms.startDate && terms.executionDays
+                ? `Término: ${fmt.date(endDateFor(terms.startDate, terms.executionDays))}`
+                : "Con inicio y plazo se calcula la fecha de término"}
+            </span>
+          </label>
           <label className="space-y-1 text-xs font-medium" title="Vacío: se usa el plazo del cronograma (días hábiles)">
             Plazo de ejecución (días cal.)
             <Input
@@ -340,6 +356,11 @@ function TermsForm({ data, pending, onSave }: { data: FccPageData; pending: bool
               disabled={disabled}
               className="tabular-nums"
             />
+            <span className="block font-normal text-muted-foreground">
+              {terms.validityDays >= 1
+                ? `Válida hasta el ${fmt.date(endDateFor(data.quote.quoteDate, terms.validityDays + 1))} (emitida el ${fmt.date(data.quote.quoteDate)})`
+                : "Indique los días de validez"}
+            </span>
           </label>
         </div>
         {TERM_FIELDS.map((f) => (

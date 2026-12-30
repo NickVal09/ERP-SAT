@@ -17,8 +17,8 @@ export async function loadFccPage(quoteId: string, user: CurrentUser) {
     prisma.projectQuote.findUniqueOrThrow({
       where: { id: quoteId },
       select: {
-        id: true, code: true, revision: true, title: true, status: true, isLocked: true, currency: true, cacheTotal: true,
-        location: true, validityDays: true, executionDays: true, scope: true, paymentTerms: true, deliveryTerms: true, warrantyTerms: true, exclusions: true, notes: true,
+        id: true, code: true, revision: true, title: true, status: true, isLocked: true, currency: true, cacheTotal: true, quoteDate: true,
+        location: true, validityDays: true, executionDays: true, startDate: true, scope: true, paymentTerms: true, deliveryTerms: true, warrantyTerms: true, exclusions: true, notes: true,
         client: { select: { businessName: true } },
         documents: {
           where: { type: "FCC" },
@@ -57,6 +57,7 @@ export async function loadFccPage(quoteId: string, user: CurrentUser) {
 
   const terms: CommercialTerms = {
     location: q.location ?? "",
+    startDate: q.startDate ? q.startDate.toISOString().slice(0, 10) : null,
     validityDays: q.validityDays,
     executionDays: q.executionDays,
     scope: q.scope ?? "",
@@ -78,6 +79,8 @@ export async function loadFccPage(quoteId: string, user: CurrentUser) {
       currency: q.currency,
       total,
       clientName: q.client.businessName,
+      /** Fecha de emisión (AAAA-MM-DD): de ella se cuenta la validez de la oferta */
+      quoteDate: q.quoteDate.toISOString().slice(0, 10),
     },
     terms,
     canEditTerms: editable && hasPermission(user, "quote", "UPDATE"),

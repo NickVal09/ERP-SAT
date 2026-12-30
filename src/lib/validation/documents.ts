@@ -3,6 +3,12 @@ import { z } from "zod";
 /** Textos comerciales del FCC (se editan con la revisión en borrador). */
 export const commercialTermsSchema = z.object({
   location: z.string().trim().max(200),
+  /** Inicio previsto de la obra (AAAA-MM-DD); vacío → sin fecha. La fecha de término la calcula el servidor. */
+  startDate: z
+    .string()
+    .trim()
+    .regex(/^(\d{4}-\d{2}-\d{2})?$/, "Fecha inválida")
+    .transform((s) => s || null),
   validityDays: z.coerce.number().int("Días enteros").min(1, "Mínimo 1 día").max(365, "Máximo 365 días"),
   /** Plazo de ejecución en días calendario (null → el del cronograma) */
   executionDays: z.number().int("Días enteros").min(1, "Mínimo 1 día").max(3650, "Máximo 3650 días").nullable(),
