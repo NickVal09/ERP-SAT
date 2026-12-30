@@ -1,0 +1,13 @@
+node_modules
+.next
+.git
+.env
+.env.*
+storage
+db_data
+.claude
+.agents
+security-reports
+security-reports.rar
+*.rar
+tsconfig.tsbuildinfo
