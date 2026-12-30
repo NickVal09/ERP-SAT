@@ -2,7 +2,7 @@
  * Datos demo de Operaciones de campo y RR. HH.: cargos vinculados a los recursos
  * de mano de obra del APU, personal con SCTR / EMO (incluye casos vencidos y por
  * vencer para ver las alertas), la ficha del supervisor de campo demo y su
- * asignación a una OT abierta.
+ * asignación aa una OT abierta.
  *
  * Idempotente: no modifica cargos ni fichas que ya existan (se editan en RR. HH.).
  * DNI ficticios (prefijo 990…).
